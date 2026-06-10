@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "voicego-orca"
+version = "0.1.0"
+description = "Orca SpeechServer plugin for voicego (TTS subprocess plugin server)."
+readme = "README.md"
+license = { text = "AGPL-3.0-or-later" }
+authors = [
+    { name = "Evgeniy Nekrasov", email = "evgeniy@nekrasov.pw" },
+]
+requires-python = ">=3.10"
+# speechd: the Python SSIP client library voicego (and speech-dispatcher) speak.
+# orca, PyGObject (GLib): runtime supplied by the Orca install (>= 50), not pinned.
+dependencies = [
+    "speechd",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=7",
+]
+
+[project.scripts]
+# dev6 — Orca customizations-hook install/uninstall entry point.
+# Replaces the dconf-inject hack with a proper edit of
+# ~/.local/share/orca/orca-customizations.py that registers voicego_orca
+# with Orca's SPEECH_FACTORY_MODULES list. See voicego_orca/cli.py.
+voicego-orca = "voicego_orca.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["voicego_orca"]

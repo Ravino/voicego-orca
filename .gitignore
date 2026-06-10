@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+.venv/
+.coverage
+htmlcov/
+
+# --- v25: process artifacts (NOT for publication) ---
+/debug/
+/STATUS.md
