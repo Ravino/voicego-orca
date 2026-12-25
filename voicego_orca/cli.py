@@ -36,7 +36,15 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-ORCA_CUSTOMIZATIONS = Path.home() / ".local/share/orca/orca-customizations.py"
+
+def _default_customizations_path() -> Path:
+    data_home = os.environ.get("XDG_DATA_HOME") or str(
+        Path.home() / ".local" / "share"
+    )
+    return Path(data_home) / "orca" / "orca-customizations.py"
+
+
+ORCA_CUSTOMIZATIONS = _default_customizations_path()
 
 BEGIN_MARKER = (
     "# === voicego-orca registration begin "
@@ -44,19 +52,62 @@ BEGIN_MARKER = (
 )
 END_MARKER = "# === voicego-orca registration end ==="
 
-REGISTRATION_BLOCK = f"""{BEGIN_MARKER}
+
+def _package_root() -> Path:
+    """The directory that must be on sys.path to import voicego_orca."""
+    return Path(__file__).resolve().parent.parent
+
+
+def _registration_block() -> str:
+    root = str(_package_root())
+    return f"""{BEGIN_MARKER}
 # Auto-added by voicego-orca. Do not edit between markers.
-# Appends voicego_orca to Orca's hardcoded SPEECH_FACTORY_MODULES list
-# so the Preferences -> Voice -> Speech system dropdown surfaces it.
-# See voicego-orca STATUS.md "Blocker 1" for the upstream context.
+# Orca 48.x imports speech factories as `orca.<module>` and reads
+# `orca.settings.speechFactoryModules`; Orca >= 50 reads
+# `orca.speech_manager.SPEECH_FACTORY_MODULES`. Register both ways and
+# expose the package on sys.path so a source checkout works without pip.
+import importlib as _importlib
+import os as _os
+import sys as _sys
+
+_root = {root!r}
+if _root not in _sys.path:
+    _sys.path.insert(0, _root)
+
 try:
-    from orca import speech_manager
-    if "voicego_orca" not in speech_manager.SPEECH_FACTORY_MODULES:
-        speech_manager.SPEECH_FACTORY_MODULES.append("voicego_orca")
+    _voicego_orca = _importlib.import_module("voicego_orca")
+    import orca as _orca
+    _sys.modules["orca.voicego_orca"] = _voicego_orca
+    setattr(_orca, "voicego_orca", _voicego_orca)
+    try:
+        from orca import settings as _orca_settings
+        if "voicego_orca" not in _orca_settings.speechFactoryModules:
+            _orca_settings.speechFactoryModules.append("voicego_orca")
+    except Exception:
+        pass
+    try:
+        from orca import speech_manager as _speech_manager
+        if "voicego_orca" not in _speech_manager.SPEECH_FACTORY_MODULES:
+            _speech_manager.SPEECH_FACTORY_MODULES.append("voicego_orca")
+    except Exception:
+        pass
+    try:
+        from orca import settings as _orca_settings
+        _default = _os.environ.get("ORCA_VOICEGO_ORCA_DEFAULT", "1").strip().lower()
+        if _default not in ("0", "false", "no", "off"):
+            _orca_settings.speechServerFactory = "voicego_orca"
+    except Exception:
+        pass
 except Exception:
     pass
 {END_MARKER}
 """
+
+
+# Kept for backwards compatibility with external scripts that imported
+# the constant; new code uses _registration_block() (embeds the checkout
+# path computed at call time).
+REGISTRATION_BLOCK = _registration_block()
 
 
 def _timestamp() -> str:
@@ -116,10 +167,11 @@ def _planned_after_enable(existing: str) -> str:
     unchanged."""
     if _has_block(existing):
         return existing
+    block = _registration_block()
     if existing.strip():
         # Preserve existing content; separate with a blank line.
-        return existing.rstrip() + "\n\n" + REGISTRATION_BLOCK
-    return REGISTRATION_BLOCK
+        return existing.rstrip() + "\n\n" + block
+    return block
 
 
 def _planned_after_disable(existing: str) -> str:
@@ -242,8 +294,11 @@ def _write_dconf_to_spd_with_summary(*, dry_run: bool) -> tuple[bool, str]:
             except Exception:  # noqa: BLE001
                 pass
         if schema is None:
-            return False, (
-                "  dconf:   org.gnome.Orca.Speech schema not registered"
+            # Orca 48 uses the JSON backend (user-settings.conf) and ships no
+            # org.gnome.Orca.Speech GSettings schema; nothing to flip.
+            return True, (
+                "  dconf:   org.gnome.Orca.Speech schema not registered "
+                "(Orca 48 JSON settings; no dconf change needed)"
             )
         settings = Gio.Settings.new_full(
             schema, None, "/org/gnome/orca/default/speech/"

@@ -10,8 +10,10 @@ the speech server (see `voicego_orca/fallback.py`).
 If for any reason the fallback failed and Orca is silent:
 
 1. Stop Orca: `orca --quit`
-2. Manually edit `~/.local/share/orca/user-settings.conf`:
-   - Set `speechServerFactory` to `'speechdispatcherfactory'`
+2. Manually edit `~/.local/share/orca/user-settings.conf` (Orca 48.x
+   JSON backend; Orca ≥ 50 also has a dconf/GSettings layer):
+   - Set `speechServerFactory` to `'speechdispatcherfactory'` in
+     `general` and in the active `profiles.<name>` block
    - Reset `speechServerInfo` to the speech-dispatcher default (or
      delete the key; Orca repopulates it on next start)
 3. Restart Orca: `orca --replace`

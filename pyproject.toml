@@ -12,11 +12,11 @@ authors = [
     { name = "Evgeniy Nekrasov", email = "evgeniy@nekrasov.pw" },
 ]
 requires-python = ">=3.10"
-# speechd: the Python SSIP client library voicego (and speech-dispatcher) speak.
-# orca, PyGObject (GLib): runtime supplied by the Orca install (>= 50), not pinned.
-dependencies = [
-    "speechd",
-]
+# speechd / PyGObject (GLib) are distro packages (python3-speechd,
+# python3-gi) supplied by the Orca installation and are not available from
+# PyPI. install.sh checks them at runtime; keep pip dependencies empty so
+# `pip install --user .` works on Debian/Ubuntu.
+dependencies = []
 
 [project.optional-dependencies]
 test = [

@@ -30,9 +30,29 @@ speech goes, and never leaves the user in silence:
   A transient Python error degrades the session in-memory only (no disk
   write); only a confirmed-unreachable probe rewrites settings.
 
+## Quick install
+
+1. Make sure the voicego daemon is running (it listens on `/run/user/<uid>/voicego.sock`).
+2. Install the plugin and register it with Orca:
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/Ravino/voicego-orca/main/install.sh | sh
+   ```
+   (From a clone, run `./install.sh` instead. Flags: `--no-enable`, `--version TAG/REF`, `--uninstall`, `--help`.)
+3. Restart Orca when convenient: `orca --replace`.
+
+**What is installed?** The plugin is a small Python package — `voicego_orca/`
+contains the speech factory (`factory.py`), SSIP catalog, fallback, diagnostics
+and the `voicego-orca` CLI (`cli.py`). It is not a single file. Orca itself is
+not patched: registration is one hook file,
+`~/.local/share/orca/orca-customizations.py`, edited idempotently with a
+timestamped backup by `voicego-orca enable` (run automatically by
+`install.sh`). The installer downloads the source tarball from `main` (or the
+`--version` ref) when piped, installs the package into the user site with
+`pip install --user`, and never restarts Orca for you.
+
 ## Requirements
 
-- **Orca** ≥ 50 (the speech-server factory API this plugin implements)
+- **Orca** ≥ 48.1 (Orca 48.x camelCase factory API and Orca ≥ 50 snake_case API are both supported)
 - **python3-speechd** — the `speechd` SSIP client library
 - **python3-gi** (PyGObject / GLib) — already a hard dependency of Orca
 - **voicego ≥ v2.0.1** — the plugin relies on `HISTORY GET CLIENT_ID`
@@ -41,16 +61,26 @@ speech goes, and never leaves the user in silence:
 
 ## Install
 
+The recommended path is the quick install above. Manual equivalent:
+
 ```sh
-pip install --user -e .      # editable; or `pip install --user .`
+pip install --user .         # add --break-system-packages on PEP 668 distros
 voicego-orca enable          # register the plugin with Orca
 orca --replace               # restart Orca to load it
 ```
 
+`install.sh` checks Python ≥ 3.10, pip, `python3-speechd` and `python3-gi`
+first; on Debian 13's externally-managed Python it adds
+`--break-system-packages` so the install lands in `~/.local`. Use
+`install.sh --uninstall` to unregister and remove the package.
+
 `voicego-orca enable` edits `~/.local/share/orca/orca-customizations.py`
-(Orca's startup hook) to append `voicego_orca` to Orca's
-`SPEECH_FACTORY_MODULES`. It is idempotent, preserves any existing
-content in that file, and writes a timestamped backup before any change.
+(Orca's startup hook) to register `orca.voicego_orca` and append
+`voicego_orca` to the factory list (`orca.settings.speechFactoryModules`
+on Orca 48.x, `SPEECH_FACTORY_MODULES` on Orca ≥ 50). It also selects
+`voicego_orca` as the default factory unless `ORCA_VOICEGO_ORCA_DEFAULT=0`.
+It is idempotent, preserves any existing content in that file, and writes
+a timestamped backup before any change.
 
 Other subcommands:
 
@@ -71,14 +101,16 @@ voicego daemon and systemd unit.
 ## Configuration
 
 By default the plugin connects to voicego at
-`unix_socket:$XDG_RUNTIME_DIR/voicego/voicego.sock`
-(i.e. `/run/user/<uid>/voicego/voicego.sock`), matching the
-`voicegod.service` unit shipped with voicego.
+`unix_socket:$XDG_RUNTIME_DIR/voicego.sock`
+(i.e. `/run/user/<uid>/voicego.sock`), the flat socket used by the live
+`voicegod` service.
 
 Override the address with the **`VOICEGO_SOCKET`** environment variable
-(a full speechd-style address, e.g. `unix_socket:/tmp/voicego.sock`). The
-plugin sets `SPEECHD_ADDRESS` internally for the duration of the connect,
-so it never disturbs a speech-dispatcher client's own address.
+(either a raw path or a full speechd-style address, e.g.
+`unix_socket:/tmp/voicego.sock`); `SPEECHD_ADDRESS` is honoured as a
+second fallback. The client is opened with `autospawn=False`, so a
+missing/restarting voicego never lets upstream speech-dispatcher spawn on
+its socket.
 
 ## Usage
 

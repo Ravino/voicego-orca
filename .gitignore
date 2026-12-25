@@ -12,3 +12,6 @@ htmlcov/
 # --- v25: process artifacts (NOT for publication) ---
 /debug/
 /STATUS.md
+
+# Local isolated test artifacts (Orca/voicegod smoke)
+/tmp/

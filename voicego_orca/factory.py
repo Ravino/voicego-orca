@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import functools
 import gc
+import inspect
 import os
 import sys
 import time
@@ -41,8 +42,29 @@ from gi.repository import GLib
 
 from orca import debug, guilabels, speechserver
 from orca.acss import ACSS
-from orca.speechserver import CapitalizationStyle, PunctuationStyle
 from orca.ssml import SSML, SSMLCapabilities
+
+try:
+    from orca import messages as orca_messages
+except Exception:  # pragma: no cover — always present in Orca 48+
+    orca_messages = None
+
+try:
+    from orca import settings as orca_settings
+except Exception:  # pragma: no cover — always present in Orca 48+
+    orca_settings = None
+
+# Orca 48.x exposes the legacy camelCase factory API and settings constants;
+# Orca >= 50 uses snake_case methods and PunctuationStyle/CapitalizationStyle
+# enums.  Import the enums when present, otherwise fall back to the Orca 48
+# settings constants (mapped by the punct helper below).
+try:
+    from orca.speechserver import CapitalizationStyle, PunctuationStyle
+except ImportError:  # Orca 48.x
+    CapitalizationStyle = None  # type: ignore[assignment]
+    PunctuationStyle = None  # type: ignore[assignment]
+
+ORCA_LEGACY_48 = hasattr(speechserver.SpeechServer, "getFactoryName")
 
 from voicego_orca import catalog
 from voicego_orca.diag import diag_warn  # L2 visibility channel
@@ -134,17 +156,99 @@ else:
 _LOG = "VOICEGO"
 
 
+def _normalize_voicego_address(value: str) -> str:
+    """Accept either a raw socket path or a speechd-style address."""
+    value = value.strip()
+    scheme, sep, rest = value.partition(":")
+    if sep and scheme in ("unix_socket", "unix", "inet_socket", "inet"):
+        if scheme == "unix":
+            scheme = "unix_socket"
+        elif scheme == "inet":
+            scheme = "inet_socket"
+        return f"{scheme}:{rest}"
+    return f"unix_socket:{value}"
+
+
 def _voicego_address() -> str:
     """Return the speechd-style address voicego listens on.
 
-    Operator override: `VOICEGO_SOCKET` env var (full address). Default:
-    `unix_socket:$XDG_RUNTIME_DIR/voicego/voicego.sock`, matching the
-    contrib/systemd/voicegod.service unit shipped with voicego.
+    Precedence:
+      1. `VOICEGO_SOCKET` — a raw socket path or full speechd address;
+      2. `SPEECHD_ADDRESS` — the standard libspeechd override;
+      3. `unix_socket:$XDG_RUNTIME_DIR/voicego.sock` — the flat socket used
+         by the live voicegod service (the nested `voicego/voicego.sock`
+         path is still reachable by setting VOICEGO_SOCKET explicitly).
     """
-    if env := os.environ.get("VOICEGO_SOCKET"):
-        return env
+    env = os.environ.get("VOICEGO_SOCKET") or os.environ.get("SPEECHD_ADDRESS")
+    if env:
+        return _normalize_voicego_address(env)
     runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    return f"unix_socket:{runtime}/voicego/voicego.sock"
+    return f"unix_socket:{runtime}/voicego.sock"
+
+
+def _ssml_markup(text: str) -> str:
+    """Call whichever SSML markup helper this Orca release exposes."""
+    markup = getattr(SSML, "markup_text", None) or getattr(SSML, "markupText", None)
+    if markup is None:
+        return text
+    return markup(text, SSMLCapabilities.MARK)
+
+
+def _punctuation_mode_map() -> dict[Any, Any]:
+    """Map Orca punct styles (enum for >= 50, ints for 48.x) to speechd."""
+    if not _SPEECHD_AVAILABLE:
+        return {}
+    modes = speechd.PunctuationMode
+    most = getattr(modes, "MOST", modes.SOME)
+    named = {
+        "ALL": modes.ALL,
+        "MOST": most,
+        "SOME": modes.SOME,
+        "NONE": modes.NONE,
+    }
+    out: dict[Any, Any] = {}
+    if PunctuationStyle is not None:
+        for name, mode in named.items():
+            member = getattr(PunctuationStyle, name, None)
+            if member is not None:
+                out[member] = mode
+    if orca_settings is not None:
+        for attr, name in (
+            ("PUNCTUATION_STYLE_ALL", "ALL"),
+            ("PUNCTUATION_STYLE_MOST", "MOST"),
+            ("PUNCTUATION_STYLE_SOME", "SOME"),
+            ("PUNCTUATION_STYLE_NONE", "NONE"),
+        ):
+            value = getattr(orca_settings, attr, None)
+            if value is not None:
+                out[value] = named[name]
+    for name, mode in named.items():
+        out[name.lower()] = mode
+    return out
+
+
+def _legacy_capitalization_mode() -> str:
+    """Orca 48 stores capitalizationStyle as 'none'/'spell'/'icon'."""
+    style = getattr(orca_settings, "capitalizationStyle", "none") if orca_settings else "none"
+    if style == "icon":
+        return "icon"
+    if style == "spell":
+        return "spell"
+    return "none"
+
+
+def _ctx_get(ctx: Any, snake: str, camel: str, default: Any = None) -> Any:
+    """Read SayAllContext attrs across Orca 48 (camelCase) and >= 50."""
+    if hasattr(ctx, snake):
+        return getattr(ctx, snake)
+    return getattr(ctx, camel, default)
+
+
+def _ctx_set(ctx: Any, value: Any, snake: str, camel: str) -> None:
+    if hasattr(ctx, snake):
+        setattr(ctx, snake, value)
+    else:
+        setattr(ctx, camel, value)
 
 
 # --------------------------------------------------------------------
@@ -200,16 +304,10 @@ class _SharedConnection:
         # is a fresh session — owner-visible nav burst boundary).
         self._q_full_window_start: float = 0.0
         self._q_full_window_count: int = 0
-        self._punct_map: dict[PunctuationStyle, Any] = {}
+        self._punct_map: dict[Any, Any] = {}
         self._cb_map: dict[Any, Any] = {}
         if _SPEECHD_AVAILABLE:
-            most = getattr(speechd.PunctuationMode, "MOST", speechd.PunctuationMode.SOME)
-            self._punct_map = {
-                PunctuationStyle.ALL: speechd.PunctuationMode.ALL,
-                PunctuationStyle.MOST: most,
-                PunctuationStyle.SOME: speechd.PunctuationMode.SOME,
-                PunctuationStyle.NONE: speechd.PunctuationMode.NONE,
-            }
+            self._punct_map = _punctuation_mode_map()
             self._cb_map = {
                 speechd.CallbackType.BEGIN: speechserver.SayAllContext.PROGRESS,
                 speechd.CallbackType.CANCEL: speechserver.SayAllContext.INTERRUPTED,
@@ -221,19 +319,37 @@ class _SharedConnection:
     # ---- connection ----
 
     def _connect(self) -> None:
-        prev = os.environ.get("SPEECHD_ADDRESS")
-        os.environ["SPEECHD_ADDRESS"] = _voicego_address()
+        if not _SPEECHD_AVAILABLE:
+            self._client = None
+            return
+        address = _voicego_address()
+        kwargs: dict[str, Any] = {"component": "shared"}
         try:
-            self._client = speechd.SSIPClient("Orca-VoiceGo", component="shared")
+            params = inspect.signature(speechd.SSIPClient).parameters
+        except (TypeError, ValueError):
+            params = {}
+        prev: str | None = None
+        if "address" in params:
+            kwargs["address"] = address
+            if "autospawn" in params:
+                # Never let upstream speech-dispatcher spawn on voicego's
+                # socket path when voicego is down/restarting.
+                kwargs["autospawn"] = False
+        else:  # old python3-speechd: fall back to SPEECHD_ADDRESS
+            prev = os.environ.get("SPEECHD_ADDRESS")
+            os.environ["SPEECHD_ADDRESS"] = address
+        try:
+            self._client = speechd.SSIPClient("Orca-VoiceGo", **kwargs)
         except Exception as e:  # noqa: BLE001
             debug.print_message(debug.LEVEL_SEVERE, f"{_LOG}: connect failed: {e}", True)
             self._client = None
             return
         finally:
-            if prev is None:
-                os.environ.pop("SPEECHD_ADDRESS", None)
-            else:
-                os.environ["SPEECHD_ADDRESS"] = prev
+            if not ("address" in params):
+                if prev is None:
+                    os.environ.pop("SPEECHD_ADDRESS", None)
+                else:
+                    os.environ["SPEECHD_ADDRESS"] = prev
         self._client.set_priority(speechd.Priority.TEXT)
         self._client.set_data_mode(speechd.DataMode.SSML)
         # Cache the X-ENGINES list once per connection; we refresh on reset.
@@ -857,7 +973,7 @@ class _SharedConnection:
                 self._send(self._client.char, text)
                 return
             try:
-                ssml = SSML.markup_text(text, SSMLCapabilities.MARK)
+                ssml = _ssml_markup(text)
             except Exception as e:  # noqa: BLE001
                 # SSML markup failure on large/odd text must not kill
                 # speech. Fall back to plain text — voicegod accepts
@@ -1100,11 +1216,34 @@ class SpeechServer(speechserver.SpeechServer):
             s.shutdown()
         _SharedConnection.shutdown()
 
+    # ---- Orca 48.x camelCase factory API ----
+    # Orca 48's speech.py / orca_gui_prefs.py / speech_and_verbosity_manager.py
+    # call these names; Orca >= 50 uses the snake_case forms above.
+    @staticmethod
+    def getFactoryName() -> str:
+        return SpeechServer.get_factory_name()
+
+    @staticmethod
+    def getSpeechServers() -> list[SpeechServer]:
+        return SpeechServer.get_speech_servers()
+
+    @staticmethod
+    def shutdownActiveServers() -> None:
+        SpeechServer.shutdown_active_servers()
+
     def __init__(self, sid: str) -> None:
         super().__init__()
         self._id = sid
         self._conn = _SharedConnection.get()
         self._default_voice: dict[str, Any] = {}
+        # Orca 48's speech.init() calls get_speech_server() before
+        # getSpeechServers(); if voicego is unreachable the connection is
+        # None and we must return None so Orca can fall through to its
+        # next configured factory (speech-dispatcher).
+        if self._conn._client is None:  # noqa: SLF001
+            self._conn._ensure_connected()
+        if self._conn._client is None:  # noqa: SLF001
+            return
         # Activate this server's module immediately, except for the
         # 'default' pseudo-server which leaves voicegod on its TOML default.
         if sid != SpeechServer.DEFAULT_SERVER_ID:
@@ -1118,7 +1257,12 @@ class SpeechServer(speechserver.SpeechServer):
             self._conn.select_module(self._id)
 
     @_safe
-    def speak(self, text: str | None = None, acss: dict[str, Any] | None = None) -> None:
+    def speak(
+        self,
+        text: str | None = None,
+        acss: dict[str, Any] | None = None,
+        interrupt: bool = True,
+    ) -> None:
         if not text:
             return
         self._activate()
@@ -1130,11 +1274,15 @@ class SpeechServer(speechserver.SpeechServer):
         self,
         character: str,
         acss: dict[str, Any] | None = None,
-        cap_style: CapitalizationStyle | None = None,
+        cap_style: Any = None,
     ) -> None:
         self._activate()
         self._conn.apply(self._default_voice, acss)
-        if cap_style == CapitalizationStyle.SPELL:
+        spell = (
+            CapitalizationStyle is not None
+            and cap_style == CapitalizationStyle.SPELL
+        )
+        if spell:
             self._conn.set_cap_let_recogn("spell")
             self._conn.char(character)
             self._conn.set_cap_let_recogn("none")
@@ -1213,11 +1361,18 @@ class SpeechServer(speechserver.SpeechServer):
                             True,
                         )
                     else:
-                        ctx.current_offset = ctx.start_offset + start
-                        ctx.current_end_offset = ctx.start_offset + end
+                        start_offset = _ctx_get(ctx, "start_offset", "startOffset", 0)
+                        _ctx_set(ctx, start_offset + start, "current_offset", "currentOffset")
+                        _ctx_set(
+                            ctx,
+                            start_offset + end,
+                            "current_end_offset",
+                            "currentEndOffset",
+                        )
             elif kind == speechserver.SayAllContext.COMPLETED:
-                ctx.current_offset = ctx.end_offset
-                ctx.current_end_offset = None
+                end_offset = _ctx_get(ctx, "end_offset", "endOffset", 0)
+                _ctx_set(ctx, end_offset, "current_offset", "currentOffset")
+                _ctx_set(ctx, None, "current_end_offset", "currentEndOffset")
             GLib.idle_add(cb, ctx.copy(), kind)
             if kind == speechserver.SayAllContext.COMPLETED:
                 GLib.idle_add(self._say_all_step, it, cb)
@@ -1390,6 +1545,147 @@ class SpeechServer(speechserver.SpeechServer):
             out = out[:maximum]
         return out
 
+    # ---- Orca 48.x camelCase speech-server API ----
+
+    def getVoiceFamilies(self) -> list[speechserver.VoiceFamily]:
+        return self.get_voice_families()
+
+    def getVoiceFamiliesForLanguage(
+        self,
+        language: str,
+        dialect: str = "",
+        maximum: int | None = None,
+    ) -> list[tuple[str, str, str | None]]:
+        return self.get_voice_families_for_language(
+            language, dialect, variant=None, maximum=maximum
+        )
+
+    def getLanguage(self) -> str:
+        return self._conn._current_lang or ""  # noqa: SLF001
+
+    def setLanguage(self, language: str, dialect: str = "") -> None:
+        if not language:
+            return
+        self._activate()
+        lang = language.lower()
+        self._conn.apply(
+            self._default_voice,
+            {
+                ACSS.FAMILY: {
+                    speechserver.VoiceFamily.LANG: lang,
+                    speechserver.VoiceFamily.DIALECT: (dialect or "").lower(),
+                    speechserver.VoiceFamily.NAME: "",
+                }
+            },
+        )
+
+    def shouldChangeVoiceForLanguage(self, language: str, dialect: str = "") -> bool:
+        current_language, current_dialect = self._normalized_language_and_dialect(
+            self.getLanguage()
+        )
+        other_language, other_dialect = self._normalized_language_and_dialect(
+            language, dialect
+        )
+        if current_language == other_language and current_dialect == other_dialect:
+            return False
+        self.get_voice_families_for_language(
+            other_language, other_dialect, maximum=1
+        )
+        return True
+
+    @staticmethod
+    def _normalized_language_and_dialect(language: str, dialect: str = "") -> tuple[str, str]:
+        language = language or ""
+        dialect = dialect or ""
+        if "-" in language:
+            left, right = language.split("-", 1)
+            return left.lower(), right.lower()
+        return language.lower(), dialect.lower()
+
+    def getVoiceFamily(self) -> VoiceFamily:
+        return self.get_voice_family()
+
+    def setVoiceFamily(self, family: VoiceFamily) -> None:
+        self.set_voice_family(family)
+
+    def getOutputModule(self) -> str:
+        return self.get_output_module()
+
+    def setOutputModule(self, module_id: str) -> None:
+        self.set_output_module(module_id)
+
+    def setDefaultVoice(self, default_voice: dict[str, Any]) -> None:
+        self.set_default_voice(default_voice)
+
+    def clearVoiceFamiliesCache(self) -> None:
+        self.clear_voice_families_cache()
+
+    def clearCachedVoiceProperties(self) -> None:
+        self.clear_cached_voice_properties()
+
+    @_safe
+    def updatePunctuationLevel(self) -> None:
+        level = None
+        if orca_settings is not None:
+            level = getattr(orca_settings, "verbalizePunctuationStyle", None)
+        if level is not None:
+            self._conn.set_punctuation(level)
+
+    @_safe
+    def updateCapitalizationStyle(self) -> None:
+        self._conn.set_cap_let_recogn(_legacy_capitalization_mode())
+
+    def _change_legacy_default(
+        self,
+        key: Any,
+        step: float,
+        hi: float,
+        lo: float,
+        default: float,
+        message_attr: str,
+    ) -> None:
+        acss = None
+        if orca_settings is not None:
+            voices = getattr(orca_settings, "voices", None)
+            if isinstance(voices, dict):
+                acss = voices.get(getattr(orca_settings, "DEFAULT_VOICE", "default"))
+        if not isinstance(acss, dict):
+            acss = dict(self._default_voice)
+        cur = acss.get(key, default)
+        try:
+            cur = float(cur)
+        except (TypeError, ValueError):
+            cur = default
+        acss[key] = max(lo, min(hi, cur + step))
+        self._conn.apply(self._default_voice, acss)
+        msg = getattr(orca_messages, message_attr, None) if orca_messages else None
+        if msg:
+            self.speak(msg, acss=acss)
+
+    @_safe
+    def increaseSpeechRate(self, step: int = 5) -> None:
+        self._change_legacy_default(ACSS.RATE, step, 99, 0, 50, "SPEECH_FASTER")
+
+    @_safe
+    def decreaseSpeechRate(self, step: int = 5) -> None:
+        self._change_legacy_default(ACSS.RATE, -step, 99, 0, 50, "SPEECH_SLOWER")
+
+    @_safe
+    def increaseSpeechPitch(self, step: float = 0.5) -> None:
+        self._change_legacy_default(ACSS.AVERAGE_PITCH, step, 9, 0, 5, "SPEECH_HIGHER")
+
+    @_safe
+    def decreaseSpeechPitch(self, step: float = 0.5) -> None:
+        self._change_legacy_default(ACSS.AVERAGE_PITCH, -step, 9, 0, 5, "SPEECH_LOWER")
+
+    @_safe
+    def increaseSpeechVolume(self, step: float = 0.5) -> None:
+        self._change_legacy_default(ACSS.GAIN, step, 9, 0, 10, "SPEECH_LOUDER")
+
+    @_safe
+    def decreaseSpeechVolume(self, step: float = 0.5) -> None:
+        self._change_legacy_default(ACSS.GAIN, -step, 9, 0, 10, "SPEECH_SOFTER")
+
     def get_voice_family(self) -> VoiceFamily:
         # The shared connection's _current_voice/_current_lang reflect
         # whatever we last SET on the wire; surface them.
@@ -1418,7 +1714,13 @@ class SpeechServer(speechserver.SpeechServer):
         return self._conn.available_modules()
 
     def get_output_module(self) -> str:
-        return self._conn.active_module or ""
+        if self._id == SpeechServer.DEFAULT_SERVER_ID:
+            return (
+                self._conn.active_module
+                or self._conn.default_engine_name()
+                or ""
+            )
+        return self._id
 
     @_safe
     def set_output_module(self, module_id: str) -> None:
@@ -1439,6 +1741,10 @@ class SpeechServer(speechserver.SpeechServer):
 
     def _bump(self, key: Any, step: float, hi: float, lo: float = 0.0) -> None:
         cur = self._default_voice.get(key, (hi + lo) / 2)
+        try:
+            cur = float(cur)
+        except (TypeError, ValueError):
+            cur = (hi + lo) / 2
         new = max(lo, min(hi, cur + step))
         self._default_voice[key] = new
         self._conn.apply(self._default_voice, None)
@@ -1470,12 +1776,19 @@ class SpeechServer(speechserver.SpeechServer):
     # ---- punctuation / capitalization ----
 
     @_safe
-    def update_punctuation_level(self, level: PunctuationStyle) -> None:
-        self._conn.set_punctuation(level)
+    def update_punctuation_level(self, level: Any = None) -> None:
+        if level is None and orca_settings is not None:
+            level = getattr(orca_settings, "verbalizePunctuationStyle", None)
+        if level is not None:
+            self._conn.set_punctuation(level)
 
     @_safe
-    def update_capitalization_style(self, style: str) -> None:
-        sd = "icon" if style == CapitalizationStyle.ICON.value else "none"
+    def update_capitalization_style(self, style: Any = None) -> None:
+        raw = getattr(style, "value", style) if style is not None else None
+        if isinstance(raw, str):
+            sd = "icon" if raw == "icon" else ("spell" if raw == "spell" else "none")
+        else:
+            sd = _legacy_capitalization_mode()
         self._conn.set_cap_let_recogn(sd)
 
     # ---- caches (no-op — the shared connection is authoritative) ----
@@ -1503,5 +1816,5 @@ class SpeechServer(speechserver.SpeechServer):
     def shutdown(self) -> None:
         SpeechServer._active_servers.pop(self._id, None)
 
-    def reset(self) -> None:
+    def reset(self, text: str | None = None, acss: dict[str, Any] | None = None) -> None:
         self._conn.reset()

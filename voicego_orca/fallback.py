@@ -50,9 +50,17 @@ import time
 from typing import Callable
 
 # Defaults
-_DEFAULT_USER_SETTINGS = os.path.expanduser(
-    "~/.local/share/orca/user-settings.conf"
-)
+# -------
+
+def _default_user_settings() -> str:
+    """Resolve Orca's user-settings.conf under the active XDG data dir."""
+    data_home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser(
+        "~/.local/share"
+    )
+    return os.path.join(data_home, "orca", "user-settings.conf")
+
+
+_DEFAULT_USER_SETTINGS = _default_user_settings()
 _SPD_FACTORY_NAME = "speechdispatcherfactory"
 # Reconnect-backoff cadence + probe timeout, tuned for SCREEN-READER latency.
 # A blind user navigating Orca must NOT wait ~7 s for the fallback to fire
@@ -154,7 +162,7 @@ def reconnect_with_backoff(
 
 def fallback_to_speech_dispatcher(
     reason: str,
-    settings_path: str = _DEFAULT_USER_SETTINGS,
+    settings_path: str | None = None,
     reload_speech: Callable[[], None] | None = None,
     dconf_writer: Callable[[], bool] | None = None,
 ) -> bool:
@@ -188,6 +196,8 @@ def fallback_to_speech_dispatcher(
     Never raises.
     """
     try:
+        if settings_path is None:
+            settings_path = _default_user_settings()
         _log_warn(f"fallback_to_speech_dispatcher: {reason}")
 
         # Step 1 — read settings.
@@ -441,16 +451,30 @@ def _rewrite_orca_dconf_to_spd() -> bool:
 def _do_reload_speech(reload_speech: Callable[[], None] | None) -> None:
     """Invoke the Orca speech-reload entry point (or the override).
 
-    The default loads the singleton `speech_manager.get_manager()` and
-    calls `refresh_speech()` — the same path Orca's presentation
-    manager uses internally (presentation_manager.py:198). May raise;
-    the caller handles best-effort semantics.
+    Orca >= 50: `speech_manager.get_manager().refresh_speech()`.
+    Orca 48.x: no `speech_manager` module exists; update the runtime
+    factory setting (so `speech.init()` does not re-read the old value)
+    and call `speech_and_verbosity_manager.get_manager().refresh_speech()`.
+    May raise; the caller handles best-effort semantics.
     """
     if reload_speech is not None:
         reload_speech()
         return
-    from orca import speech_manager
-    speech_manager.get_manager().refresh_speech()
+    try:
+        from orca import speech_manager  # Orca >= 50
+    except ImportError:
+        speech_manager = None
+    if speech_manager is not None:
+        speech_manager.get_manager().refresh_speech()
+        return
+    try:
+        from orca import settings as orca_settings
+        orca_settings.speechServerFactory = _SPD_FACTORY_NAME
+        orca_settings.speechServerInfo = None
+    except Exception:  # noqa: BLE001 — best effort; refresh may still work
+        pass
+    from orca import speech_and_verbosity_manager
+    speech_and_verbosity_manager.get_manager().refresh_speech()
 
 
 def _log_warn(msg: str) -> None:

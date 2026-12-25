@@ -28,8 +28,8 @@ control.
 ## Pointing at a non-default voicego socket
 
 By default the plugin connects to
-`unix_socket:$XDG_RUNTIME_DIR/voicego/voicego.sock`. To use a different
-socket, set the **`VOICEGO_SOCKET`** environment variable (a full
+`unix_socket:$XDG_RUNTIME_DIR/voicego.sock`. To use a different socket,
+set the **`VOICEGO_SOCKET`** environment variable (a raw path or full
 speechd-style address) before launching Orca, e.g.:
 
 ```sh
