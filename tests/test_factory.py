@@ -329,6 +329,18 @@ class TestVoiceCatalogueUsesXVerbs(_FactoryTestBase):
         # Same content as the espeakng wrapper would report.
         self.assertEqual(len(families), 1)
 
+    def test_default_server_stays_on_catalog_default_after_wrappers_constructed(self) -> None:
+        # get_speech_servers constructs per-engine wrappers; each wrapper
+        # activates its module on the shared connection. The default
+        # pseudo-server must still report the X-ENGINES default engine's
+        # voices, not whatever wrapper happened to be constructed last.
+        servers = factory.SpeechServer.get_speech_servers()
+        default = next(s for s in servers if s._id == "default")
+        families = default.get_voice_families()
+        from orca import speechserver as orca_ss
+        names = [f[orca_ss.VoiceFamily.NAME] for f in families]
+        self.assertEqual(names, ["English (America)"])
+
     def test_default_server_follows_explicit_output_module(self) -> None:
         # Orca's Voice Family dropdown calls set_output_module on the
         # current server with the user's pick; the next

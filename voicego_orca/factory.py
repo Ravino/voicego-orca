@@ -66,7 +66,7 @@ except ImportError:  # Orca 48.x
 
 ORCA_LEGACY_48 = hasattr(speechserver.SpeechServer, "getFactoryName")
 
-from voicego_orca import catalog
+from voicego_orca import catalog, orca48_compat
 from voicego_orca.diag import diag_warn  # L2 visibility channel
 from voicego_orca.fallback import (
     fallback_to_speech_dispatcher,
@@ -1181,6 +1181,10 @@ class SpeechServer(speechserver.SpeechServer):
         first; Gate-2 stub always returns True so normal flow continues.
         At Gate 3 a False result hands off to the fallback module before
         returning an empty list to Orca."""
+        # Orca 48.1 Preferences calls this while building its speech
+        # widgets; install the narrow GUI compatibility shim before its
+        # buggy language/family index bookkeeping runs.
+        orca48_compat.patch_orca48_prefs()
         if not is_voicego_reachable(_voicego_address()):
             debug.print_message(
                 debug.LEVEL_WARNING,
@@ -1201,6 +1205,7 @@ class SpeechServer(speechserver.SpeechServer):
 
     @staticmethod
     def get_speech_server(info: list[str] | None = None) -> SpeechServer | None:
+        orca48_compat.patch_orca48_prefs()
         sid = info[1] if info is not None else SpeechServer.DEFAULT_SERVER_ID
         return SpeechServer._get_speech_server(sid)
 
@@ -1236,6 +1241,12 @@ class SpeechServer(speechserver.SpeechServer):
         self._id = sid
         self._conn = _SharedConnection.get()
         self._default_voice: dict[str, Any] = {}
+        # Only the 'default' pseudo-server uses this: the engine the user
+        # explicitly selected via set_output_module on it. Kept per
+        # wrapper so constructing/activating per-engine wrappers (which
+        # share one SSIP connection) cannot silently change what
+        # 'Default Synthesizer' lists or speaks with.
+        self._selected_module: str | None = None
         # Orca 48's speech.init() calls get_speech_server() before
         # getSpeechServers(); if voicego is unreachable the connection is
         # None and we must return None so Orca can fall through to its
@@ -1253,8 +1264,9 @@ class SpeechServer(speechserver.SpeechServer):
     # ---- speak / say_all ----
 
     def _activate(self) -> None:
-        if self._id != SpeechServer.DEFAULT_SERVER_ID:
-            self._conn.select_module(self._id)
+        engine = self._effective_engine()
+        if engine:
+            self._conn.select_module(engine)
 
     @_safe
     def speak(
@@ -1402,9 +1414,12 @@ class SpeechServer(speechserver.SpeechServer):
         precedence because it reflects what was explicitly configured."
         """
         if self._id == SpeechServer.DEFAULT_SERVER_ID:
-            # Explicit selection via set_output_module wins; only fall
-            # back to the catalog default when nothing was selected.
-            return self._conn.active_module or self._conn.default_engine_name()
+            # Explicit selection via set_output_module on this wrapper
+            # wins; otherwise fall back to the catalog default. Do NOT
+            # use the shared connection's active_module: per-engine
+            # wrappers share that connection and legitimately switch it
+            # whenever they are constructed or activated.
+            return self._selected_module or self._conn.default_engine_name()
         return self._id
 
     def get_voice_families(self) -> list[speechserver.VoiceFamily]:
@@ -1715,11 +1730,7 @@ class SpeechServer(speechserver.SpeechServer):
 
     def get_output_module(self) -> str:
         if self._id == SpeechServer.DEFAULT_SERVER_ID:
-            return (
-                self._conn.active_module
-                or self._conn.default_engine_name()
-                or ""
-            )
+            return self._effective_engine() or ""
         return self._id
 
     @_safe
@@ -1733,6 +1744,10 @@ class SpeechServer(speechserver.SpeechServer):
             # testing 2026-05-30; see dev7 commit body).
             return
         self._conn.select_module(module_id)
+        if self._id == SpeechServer.DEFAULT_SERVER_ID:
+            modules = self._conn.available_modules()
+            if not modules or module_id in modules:
+                self._selected_module = module_id
 
     # ---- defaults + hotkey nudges ----
 
