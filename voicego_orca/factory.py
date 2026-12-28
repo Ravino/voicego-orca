@@ -736,6 +736,23 @@ class _SharedConnection:
         """The X-ENGINES list cached at connect time."""
         return self._engines
 
+    def refresh_engines(self) -> tuple[catalog.Engine, ...]:
+        """Re-fetch X-ENGINES on the open connection.
+
+        Keeps the cached tuple if the call fails (for example while
+        voicegod is restarting) so transient errors never empty the
+        engine list.
+        """
+        if self._client is None:
+            return self._engines
+        try:
+            self._engines = tuple(catalog.fetch_engines(self._client))
+        except catalog.CatalogError as e:
+            debug.print_message(
+                debug.LEVEL_WARNING, f"{_LOG}: X-ENGINES refresh failed: {e}", True
+            )
+        return self._engines
+
     def available_modules(self) -> tuple[str, ...]:
         return tuple(e.name for e in self._engines)
 
@@ -1193,6 +1210,10 @@ class SpeechServer(speechserver.SpeechServer):
             )
             return []
         conn = _SharedConnection.get()
+        # Refresh the cached X-ENGINES list: plugins can be installed,
+        # updated or removed on the live daemon without restarting Orca.
+        # A failed refresh keeps the last known catalog.
+        conn.refresh_engines()
         out: list[SpeechServer] = []
         d = SpeechServer._get_speech_server(SpeechServer.DEFAULT_SERVER_ID)
         if d is not None:
@@ -1206,7 +1227,30 @@ class SpeechServer(speechserver.SpeechServer):
     @staticmethod
     def get_speech_server(info: list[str] | None = None) -> SpeechServer | None:
         orca48_compat.patch_orca48_prefs()
-        sid = info[1] if info is not None else SpeechServer.DEFAULT_SERVER_ID
+        sid = (
+            info[1]
+            if info is not None and len(info) > 1 and info[1]
+            else SpeechServer.DEFAULT_SERVER_ID
+        )
+        if sid != SpeechServer.DEFAULT_SERVER_ID:
+            conn = _SharedConnection.get()
+            modules = conn.available_modules()
+            if modules and sid not in modules:
+                # A saved speechServerInfo can name an engine that was
+                # removed or renamed since Orca last wrote its settings.
+                # Constructing a wrapper for that unknown id would mark
+                # the session degraded and leave the voice catalog empty;
+                # fall back to the default synthesizer instead so speech
+                # keeps working and Orca Preferences opens on a valid
+                # entry. The user can pick a current engine/voice there.
+                debug.print_message(
+                    debug.LEVEL_WARNING,
+                    f"{_LOG}: saved speechServerInfo selects engine {sid!r}, "
+                    f"not in the voicego catalog {modules}; "
+                    f"using default synthesizer",
+                    True,
+                )
+                sid = SpeechServer.DEFAULT_SERVER_ID
         return SpeechServer._get_speech_server(sid)
 
     @classmethod

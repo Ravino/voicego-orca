@@ -9,9 +9,9 @@ the remembered **language** index::
     self.selectedLanguageChoices[self.speechServersChoice] = i
 
 When the user selects a voice whose family index is >= the number of
-languages advertised by that speech server (for example, voice
-``nikolai16ct`` is the third ``ru`` voice of a server that only publishes
-one language), a second ``_setupVoices`` call (Apply / window close) does::
+languages advertised by that speech server (for example, the third
+``ru`` voice of a server that only publishes one language), a second
+``_setupVoices`` call (Apply / window close) does::
 
     self.speechLanguagesChoice = self.speechLanguagesChoices[selectedIndex]
 

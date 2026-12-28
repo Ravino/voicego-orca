@@ -230,6 +230,125 @@ class TestGetSpeechServers(_FactoryTestBase):
             self.assertEqual(factory.SpeechServer.get_speech_servers(), [])
 
 
+class TestCleanedCatalogAndStaleServerInfo(_FactoryTestBase):
+    """Current voicego lineup + a saved Orca settings entry naming a
+    removed engine (e.g. ['nikolai', 'nikolai'])."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._default_responses[("X-ENGINES",)] = (
+            282,
+            "OK ENGINE LIST SENT",
+            (
+                "espeak-ng enabled default",
+                "granit enabled",
+                "lumen enabled",
+                "newfon enabled",
+                "piper enabled",
+                "vesper enabled",
+                "zarya enabled",
+            ),
+        )
+        self._default_responses.update({
+            ("X-LANGUAGES", "granit"): (283, "OK", ("ru Russian",)),
+            ("X-VOICES", "granit", "ru"): (
+                284, "OK",
+                (
+                    "miron11 male lazy",
+                    "miron16 male lazy",
+                    "miron16ct male lazy",
+                ),
+            ),
+            ("X-LANGUAGES", "lumen"): (283, "OK", ("ru Russian",)),
+            ("X-VOICES", "lumen", "ru"): (
+                284, "OK",
+                (
+                    "kira female lazy",
+                    "kira_premium female lazy",
+                    "mila female lazy",
+                    "mila_premium female lazy",
+                    "yar male lazy",
+                    "yar_premium male lazy",
+                ),
+            ),
+            ("X-LANGUAGES", "vesper"): (283, "OK", ("ru Russian",)),
+            ("X-VOICES", "vesper", "ru"): (
+                284, "OK", ("mark male lazy", "taya female lazy"),
+            ),
+            ("X-LANGUAGES", "zarya"): (283, "OK", ("ru Russian",)),
+            ("X-VOICES", "zarya", "ru"): (284, "OK", ("sonya female lazy",)),
+        })
+
+    def test_new_engines_are_exposed_dynamically(self) -> None:
+        servers = factory.SpeechServer.get_speech_servers()
+        ids = [s._id for s in servers]
+        self.assertEqual(
+            ids,
+            [
+                "default", "espeak-ng", "granit", "lumen",
+                "newfon", "piper", "vesper", "zarya",
+            ],
+        )
+        lumen = next(s for s in servers if s._id == "lumen")
+        voices = [
+            name for name, _lang, _variant in
+            lumen.get_voice_families_for_language("ru", "RU")
+        ]
+        self.assertIn("yar_premium", voices)
+        self.assertIn("mila_premium", voices)
+        zarya = next(s for s in servers if s._id == "zarya")
+        self.assertEqual(
+            zarya.get_voice_families_for_language("ru", "RU")[0][0], "sonya"
+        )
+
+    def test_stale_saved_speech_server_info_falls_back_to_default(self) -> None:
+        srv = factory.SpeechServer.get_speech_server(["nikolai", "nikolai"])
+        self.assertIsNotNone(srv)
+        self.assertEqual(srv._id, "default")
+        self.assertNotIn("nikolai", factory.SpeechServer._active_servers)
+        client = _FakeSSIPClient.instances[0]
+        self.assertFalse(
+            [c for c in client.calls if c[0] == "set_output_module"
+             and c[1][0] == "nikolai"]
+        )
+
+    def test_valid_saved_speech_server_info_is_kept(self) -> None:
+        srv = factory.SpeechServer.get_speech_server(["lumen", "lumen"])
+        self.assertIsNotNone(srv)
+        self.assertEqual(srv._id, "lumen")
+
+    def test_get_speech_servers_refreshes_engine_catalog(self) -> None:
+        first = [s._id for s in factory.SpeechServer.get_speech_servers()]
+        self.assertIn("lumen", first)
+        # A plugin is installed on the live daemon while Orca stays open.
+        self._default_responses[("X-ENGINES",)] = (
+            282, "OK ENGINE LIST SENT",
+            (
+                "espeak-ng enabled default",
+                "granit enabled",
+                "lumen enabled",
+                "zarya enabled",
+                "zephyr enabled",
+            ),
+        )
+        ids = [s._id for s in factory.SpeechServer.get_speech_servers()]
+        self.assertIn("zephyr", ids)
+        # A removed plugin disappears from the list too.
+        self._default_responses[("X-ENGINES",)] = (
+            282, "OK ENGINE LIST SENT",
+            ("espeak-ng enabled default", "granit enabled"),
+        )
+        ids = [s._id for s in factory.SpeechServer.get_speech_servers()]
+        self.assertEqual(ids, ["default", "espeak-ng", "granit"])
+
+    def test_refresh_failure_keeps_cached_engines(self) -> None:
+        factory.SpeechServer.get_speech_servers()
+        del self._default_responses[("X-ENGINES",)]
+        ids = [s._id for s in factory.SpeechServer.get_speech_servers()]
+        self.assertIn("lumen", ids)
+        self.assertIn("zarya", ids)
+
+
 class TestSetOutputModuleRoutesThroughShared(_FactoryTestBase):
     def test_per_engine_wrapper_calls_shared_set_output_module(self) -> None:
         servers = factory.SpeechServer.get_speech_servers()
